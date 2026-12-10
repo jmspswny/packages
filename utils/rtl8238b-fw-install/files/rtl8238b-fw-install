@@ -1,0 +1,89 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Install the RTL8238B PSE firmware from a Ubiquiti UniFi Switch Flex
+# firmware image. The installed file is preserved across sysupgrade
+# (see /lib/upgrade/keep.d/rtl8238b-fw-install).
+
+FW=/lib/firmware/rtl8238b-pse.bin
+I2C_DEV=/sys/bus/i2c/devices/0-0020
+
+CHIP=RTL8238B
+
+# Known-good PSE firmware: sha256 of the extracted firmware (not of the
+# Ubiquiti image), the PSE chip it is for, the USF5P releases it was
+# found in (as checked, not a promise about later releases), and its
+# version string.
+#
+# Entries are only added, and removed only if a firmware turns out to be
+# broken. When a Ubiquiti release ships a PSE firmware not listed here,
+# install it with -f, check that PoE works on a switch with that chip,
+# then add a line here and bump PKG_RELEASE. When a new release carries
+# a listed firmware, extend that entry's release range.
+#
+# 6.3.11 to 6.4.18 carry an older, untested RTL8238B firmware (sha256
+# b9b17995...); earlier releases have no RTL8238B firmware at all.
+KNOWN_FW="
+af1aa6c91de5dcc8602706aaf4ef9eaa8a6da90a3c432be026fd89e44827d9c1 RTL8238B 6.5.32-7.6.11 PSE_RTL8238B_Dumb_Firmware_For_UBNT_V0.E_1209_20221213_PRI_REVERSE_58f0
+"
+
+# USF5P releases known to carry good firmware for this chip
+known_releases() {
+	echo "$KNOWN_FW" | awk -v c="$CHIP" '$2 == c { printf "%s%s", sep, $3; sep = ", " }'
+}
+
+usage() {
+	cat <<EOF
+usage: $0 [-f] <ubiquiti-firmware.bin>
+
+Extracts the RTL8238B PSE firmware from a UniFi Switch Flex (USF5P)
+firmware image downloaded from Ubiquiti and installs it to $FW.
+Known good: USF5P $(known_releases).
+
+  -f   install even if the firmware checksum is not a known one
+EOF
+	exit 2
+}
+
+die() {
+	echo "error: $*" >&2
+	[ -n "$TMP" ] && rm -f "$TMP"
+	exit 1
+}
+
+force=0
+[ "$1" = "-f" ] && { force=1; shift; }
+[ $# -eq 1 ] || usage
+[ -r "$1" ] || die "cannot read $1"
+
+TMP=$(mktemp /tmp/rtl8238b-pse.XXXXXX) || die "cannot create temporary file"
+
+rtl8238b-fw-extract "$1" "$TMP" ||
+	die "extraction failed; known good: USF5P $(known_releases)"
+
+sum=$(sha256sum "$TMP" | cut -d' ' -f1)
+chip=$(echo "$KNOWN_FW" | awk -v s="$sum" '$1 == s { print $2 }')
+name=$(echo "$KNOWN_FW" | awk -v s="$sum" '$1 == s { print $4 }')
+
+if [ -n "$chip" ] && [ "$chip" != "$CHIP" ]; then
+	die "this is $chip firmware, not $CHIP firmware"
+elif [ -n "$chip" ]; then
+	echo "firmware: $name"
+elif [ "$force" = 1 ]; then
+	echo "warning: unknown firmware (sha256 $sum), installing anyway" >&2
+else
+	die "unknown firmware (sha256 $sum); known good: USF5P $(known_releases). Use one of those, or -f to install anyway."
+fi
+
+mkdir -p "${FW%/*}" || die "cannot create ${FW%/*}"
+cp "$TMP" "$FW.new" && chmod 0644 "$FW.new" && mv "$FW.new" "$FW" ||
+	die "cannot write $FW"
+rm -f "$TMP"
+echo "installed $FW"
+
+# Load it right away if the PSE loader device is currently instantiated.
+if [ -w "$I2C_DEV/load_firmware" ]; then
+	echo 0 > "$I2C_DEV/load_firmware" && echo "firmware loaded into PSE"
+fi
+
+exit 0
